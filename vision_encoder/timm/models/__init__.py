@@ -45,8 +45,14 @@ from .xception_aligned import *
 from .xcit import *
 from .twins import *
 from .interfuser import *
-from .pointpillar import *
-from .memfuser import *
+try:
+    from .pointpillar import *
+except Exception as e:
+    import warnings as _w; _w.warn(f'timm: skipping pointpillar ({e})')
+try:
+    from .memfuser import *
+except Exception as e:
+    import warnings as _w; _w.warn(f'timm: skipping memfuser ({e})')
 
 from .factory import create_model, split_model_name, safe_model_name
 from .helpers import load_checkpoint, resume_checkpoint, model_parameters

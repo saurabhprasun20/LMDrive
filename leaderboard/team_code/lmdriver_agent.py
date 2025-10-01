@@ -10,6 +10,7 @@ import math
 
 import yaml
 import cv2
+import gc
 import torch
 import carla
 import numpy as np
@@ -22,6 +23,7 @@ from team_code.planner import RoutePlanner, InstructionPlanner
 from team_code.pid_controller import PIDController
 from timm.models import create_model
 from lavis.common.registry import registry
+import torch.nn as nn 
 
 try:
     import pygame
@@ -32,6 +34,19 @@ except ImportError:
 SAVE_PATH = os.environ.get("SAVE_PATH", 'eval')
 IMAGENET_DEFAULT_MEAN = (0.485, 0.456, 0.406)
 IMAGENET_DEFAULT_STD = (0.229, 0.224, 0.225)
+
+# ---- memory knobs (env overridable) ----
+MAX_LIDAR_POINTS = int(os.getenv("LMDRIVE_LIDAR_POINTS", "20000"))  # was 40000
+MAX_SEQ_FRAMES  = int(os.getenv("LMDRIVE_MAX_SEQ", "24"))           # cap temporal buffer
+DISABLE_DISPLAY = int(os.getenv("LMDRIVE_NO_DISPLAY", "0"))         # 1 to skip pygame surface
+
+ # make sure this import exists
+
+def _bn_to_float32(m):
+    if isinstance(m, (nn.BatchNorm1d, nn.BatchNorm2d, nn.BatchNorm3d, nn.SyncBatchNorm)):
+        m.float()
+
+
 
 def rotate_lidar(lidar, angle):
     radian = np.deg2rad(angle)
@@ -44,11 +59,8 @@ def rotate_lidar(lidar, angle):
 
 def lidar_to_raw_features(lidar):
     def preprocess(lidar_xyzr, lidar_painted=None):
-
         idx = (lidar_xyzr[:,0] > -1.2)&(lidar_xyzr[:,0] < 1.2)&(lidar_xyzr[:,1]>-1.2)&(lidar_xyzr[:,1]<1.2)
-
         idx = np.argwhere(idx)
-
         if lidar_painted is None:
             return np.delete(lidar_xyzr, idx, axis=0)
         else:
@@ -60,13 +72,16 @@ def lidar_to_raw_features(lidar):
     np.random.shuffle(idxs)
     lidar_xyzr = lidar_xyzr[idxs]
 
-    lidar = np.zeros((40000, 4), dtype=np.float32)
-    num_points = min(40000, len(lidar_xyzr))
-    lidar[:num_points,:4] = lidar_xyzr
+    # NOTE: respect the env knob
+    max_pts = MAX_LIDAR_POINTS
+    lidar = np.zeros((max_pts, 4), dtype=np.float32)
+    num_points = min(max_pts, len(lidar_xyzr))
+    lidar[:num_points, :4] = lidar_xyzr[:num_points]
     lidar[np.isinf(lidar)] = 0
     lidar[np.isnan(lidar)] = 0
     lidar = rotate_lidar(lidar, -90).astype(np.float32)
     return lidar, num_points
+
 
 class DisplayInterface(object):
     def __init__(self):
@@ -172,7 +187,7 @@ def create_carla_rgb_transform(
 class LMDriveAgent(autonomous_agent.AutonomousAgent):
     def setup(self, path_to_conf_file):
 
-        self._hic = DisplayInterface()
+        self._hic = None if DISABLE_DISPLAY else DisplayInterface()
         self.track = autonomous_agent.Track.SENSORS
         self.step = -1
         self.wall_start = time.time()
@@ -186,6 +201,7 @@ class LMDriveAgent(autonomous_agent.AutonomousAgent):
         self.remaining_misleading_frames = 0
 
         self.visual_feature_buffer = []
+        self.max_seq = MAX_SEQ_FRAMES
 
         self.config = imp.load_source("MainModel", path_to_conf_file).GlobalConfig()
 
@@ -211,7 +227,42 @@ class LMDriveAgent(autonomous_agent.AutonomousAgent):
 
         print('load model...')
         self.net.load_state_dict(torch.load(self.config.lmdrive_ckpt)["model"], strict=False)
-        self.net.cuda()
+
+        # free up and set math modes
+        gc.collect(); torch.cuda.empty_cache()
+        torch.backends.cuda.matmul.allow_tf32 = True
+        try:
+            torch.set_float32_matmul_precision("high")
+        except Exception:
+            pass
+
+        # choose inference dtype
+        dtype = torch.bfloat16 if torch.cuda.is_bf16_supported() else torch.float16
+        self.dtype = dtype
+
+        # self.net.to(device="cuda", dtype=dtype)
+        try:
+            print("[drive] vision_device:", getattr(self.net, "vision_device", "<unknown>"))
+            print("[drive] llm_device:", getattr(self.net, "llm_device", "<unknown>"))
+        except Exception:
+            pass
+        
+        # Move heavy vision parts to GPU, keep LLM on auto-offload
+        moved = False
+        for attr in ["visual_encoder", "vision_encoder", "vlm_visual_encoder", "image_encoder"]:
+            if hasattr(self.net, attr):
+                enc = getattr(self.net, attr)
+                enc.to("cuda", dtype=self.dtype)      # weights in half/bfloat16
+                enc.apply(_bn_to_float32)             # BUT force all BatchNorm layers to float32
+                moved = True
+                break
+
+        for attr in ["q_former", "qformer", "Qformer"]:
+            if hasattr(self.net, attr):
+                getattr(self.net, attr).to("cuda", dtype=self.dtype)
+                # Q-Former doesn't need BN tweak
+                break
+
         self.net.eval()
         self.softmax = torch.nn.Softmax(dim=1)
         self.prev_lidar = None
@@ -406,6 +457,11 @@ class LMDriveAgent(autonomous_agent.AutonomousAgent):
             sample_rate = 2
         sample_rate = 2
         self.visual_feature_buffer.append(image_embeds)
+
+        # cap sequence length to save memory
+        if len(self.visual_feature_buffer) > self.max_seq:
+            self.visual_feature_buffer = self.visual_feature_buffer[-self.max_seq:]
+
         result = self.visual_feature_buffer[::self.sample_rate]
         if (len(self.visual_feature_buffer) -1) % self.sample_rate != 0:
             result.append(self.visual_feature_buffer[-1])
@@ -420,114 +476,92 @@ class LMDriveAgent(autonomous_agent.AutonomousAgent):
 
         tick_data = self.tick(input_data)
 
+        # initial standstill to let sensors stabilize
         if self.step < 20:
             control = carla.VehicleControl()
-            control.steer = float(0)
-            control.throttle = float(0)
-            control.brake = float(1)
+            control.steer = 0.0
+            control.throttle = 0.0
+            control.brake = 1.0
             return control
 
+        # cheap frame skipping: reuse previous control on odd frames
         if self.step % 2 != 0 and self.step > 4:
             return self.prev_control
 
         velocity = tick_data["speed"]
         command = tick_data["next_command"]
 
-        rgb_front = (
-            self.rgb_front_transform(Image.fromarray(tick_data["rgb_front"]))
-            .unsqueeze(0)
-            .cuda()
-            .float()
-        )
-        rgb_left = (
-            self.rgb_left_transform(Image.fromarray(tick_data["rgb_left"]))
-            .unsqueeze(0)
-            .cuda()
-            .float()
-        )
-        rgb_right = (
-            self.rgb_right_transform(Image.fromarray(tick_data["rgb_right"]))
-            .unsqueeze(0)
-            .cuda()
-            .float()
-        )
-        rgb_rear = (
-            self.rgb_right_transform(Image.fromarray(tick_data["rgb_rear"]))
-            .unsqueeze(0)
-            .cuda()
-            .float()
-        )
-        rgb_center = (
-            self.rgb_center_transform(Image.fromarray(cv2.resize(tick_data["rgb_front"], (800, 600))))
-            .unsqueeze(0)
-            .cuda()
-            .float()
-        )
+        # === Images -> GPU in half/bfloat16 ===
+        rgb_front  = self.rgb_front_transform(Image.fromarray(tick_data["rgb_front"])).unsqueeze(0).to(device="cuda", dtype=self.dtype, non_blocking=True)
+        rgb_left   = self.rgb_left_transform(Image.fromarray(tick_data["rgb_left"])).unsqueeze(0).to(device="cuda", dtype=self.dtype, non_blocking=True)
+        rgb_right  = self.rgb_right_transform(Image.fromarray(tick_data["rgb_right"])).unsqueeze(0).to(device="cuda", dtype=self.dtype, non_blocking=True)
+        rgb_rear   = self.rgb_right_transform(Image.fromarray(tick_data["rgb_rear"])).unsqueeze(0).to(device="cuda", dtype=self.dtype, non_blocking=True)
+        rgb_center = self.rgb_center_transform(Image.fromarray(cv2.resize(tick_data["rgb_front"], (800, 600)))).unsqueeze(0).to(device="cuda", dtype=self.dtype, non_blocking=True)
 
+        # === Language instructions / notices ===
         last_instruction = self._instruction_planner.command2instruct(self.town_id, tick_data, self._route_planner.route)
         last_notice = self._instruction_planner.pos2notice(self.sampled_scenarios, tick_data)
         last_traffic_light_notice = self._instruction_planner.traffic_notice(tick_data)
         last_misleading_instruction = self._instruction_planner.command2mislead(self.town_id, tick_data)
 
-        if last_notice == '':
+        if last_notice == "":
             last_notice = last_traffic_light_notice
 
         if self.curr_instruction != last_instruction or len(self.visual_feature_buffer) > 400:
             if self.remaining_misleading_frames > 0:
-                self.remaining_misleading_frames = self.remaining_misleading_frames - 1
+                self.remaining_misleading_frames -= 1
             else:
                 self.active_misleading_instruction = False
-                if last_misleading_instruction!= '' and random.random() < 0.2:
+                if last_misleading_instruction != "" and random.random() < 0.2:
                     self.curr_instruction = last_misleading_instruction
                     self.active_misleading_instruction = True
                     self.remaining_misleading_frames = 20
                 else:
                     self.curr_instruction = last_instruction
                 self.visual_feature_buffer = []
-                self.curr_notice = ''
+                self.curr_notice = ""
                 self.curr_notice_frame_id = -1
 
+        # === Build model input dict ===
+        model_in = {
+            "rgb_front":  rgb_front,
+            "rgb_left":   rgb_left,
+            "rgb_right":  rgb_right,
+            "rgb_center": rgb_center,
+            "rgb_rear":   rgb_rear,
+            "lidar":       torch.from_numpy(tick_data["lidar"]).to("cuda", non_blocking=True).float().unsqueeze(0),
+            "num_points":  torch.tensor([tick_data["num_points"]], device="cuda").unsqueeze(0),
+            "velocity":    torch.tensor([tick_data["speed"]], device="cuda").view(1, 1).float(),
+            "target_point":torch.tensor(tick_data["target_point"], device="cuda").view(1, 2).float(),
+            "text_input":  [self.curr_instruction],
+        }
+        # === Vision encode + forward under autocast ===
+        with torch.autocast(device_type="cuda", dtype=self.dtype):
+            image_embeds = self.net.visual_encoder(model_in)
+            image_embeds = self.update_and_collect(image_embeds)
+            model_in["valid_frames"] = [image_embeds.size(1)]
 
-        input_data = {}
-        input_data["rgb_front"] = rgb_front
-        input_data["rgb_left"] = rgb_left
-        input_data["rgb_right"] = rgb_right
-        input_data["rgb_center"] = rgb_center
-        input_data["rgb_rear"] = rgb_rear
-        input_data['target_point'] = torch.tensor(tick_data['target_point']).cuda().view(1,2).float()
-        input_data["lidar"] = (
-            torch.from_numpy(tick_data["lidar"]).float().cuda().unsqueeze(0)
-        )
-        input_data['num_points'] = torch.tensor([tick_data['num_points']]).cuda().unsqueeze(0)
-        input_data['velocity'] = torch.tensor([tick_data['speed']]).cuda().view(1, 1).float()
-        input_data['text_input'] = [self.curr_instruction]
-        image_embeds = self.net.visual_encoder(input_data)
-        image_embeds = self.update_and_collect(image_embeds)
-        input_data['valid_frames'] = [image_embeds.size(1)]
+            if last_notice != "" and last_notice != self.curr_notice:
+                new_notice_flag = True
+                self.curr_notice = last_notice
+                self.curr_notice_frame_id = image_embeds.size(1) - 1
+            else:
+                new_notice_flag = False
 
-        if last_notice != '' and last_notice != self.curr_notice:
-            new_notice_flag = True
-            self.curr_notice = last_notice
-            self.curr_notice_frame_id = image_embeds.size(1) - 1
-        else:
-            new_notice_flag = False
+            if self.agent_use_notice:
+                model_in["notice_text"]     = [self.curr_notice]
+                model_in["notice_frame_id"] = [self.curr_notice_frame_id]
 
-        if self.agent_use_notice:
-            input_data['notice_text'] = [self.curr_notice]
-            input_data['notice_frame_id'] = [self.curr_notice_frame_id]
+            waypoints, is_end = self.net(model_in, inference_mode=True, image_embeds=image_embeds)
 
-        with torch.cuda.amp.autocast(enabled=True):
-            waypoints, is_end = self.net(input_data, inference_mode=True, image_embeds=image_embeds)
-
-        waypoints = waypoints[-1]
-        waypoints = waypoints.view(5, 2)
-        end_prob = self.softmax(is_end)[-1][1] # is_end[1] means the prob of the frame is the last frame
+        waypoints = waypoints[-1].view(5, 2)
+        end_prob = self.softmax(is_end)[-1][1]  # probability last frame is end
 
         steer, throttle, brake, metadata = self.control_pid(waypoints, velocity)
 
         if end_prob > 0.75:
             self.visual_feature_buffer = []
-            self.curr_notice = ''
+            self.curr_notice = ""
             self.curr_notice_frame_id = -1
 
         if brake < 0.05:
@@ -540,35 +574,44 @@ class LMDriveAgent(autonomous_agent.AutonomousAgent):
         control.throttle = float(throttle)
         control.brake = float(brake)
 
-        display_data = {}
-        display_data['rgb_front'] = cv2.resize(tick_data['rgb_front'], (1200, 900))
-        display_data['rgb_left'] = cv2.resize(tick_data['rgb_left'], (280, 210))
-        display_data['rgb_right'] = cv2.resize(tick_data['rgb_right'], (280, 210))
-        display_data['rgb_center'] = cv2.resize(tick_data['rgb_front'][330:570, 480:720], (210, 210))
-        if self.active_misleading_instruction:
-            display_data['instruction'] = "Instruction: [Misleading] %s" % input_data['text_input'][0]
-        else:
-            display_data['instruction'] = "Instruction: %s" % input_data['text_input'][0]
-        display_data['time'] = 'Time: %.3f. Frames: %d. End prob: %.2f' % (timestamp, len(self.visual_feature_buffer), end_prob)
-        display_data['meta_control'] = 'Throttle: %.2f. Steer: %.2f. Brake: %.2f' %(
-            control.steer, control.throttle, control.brake
-        )
-        display_data['waypoints'] = 'Waypoints: (%.1f, %.1f), (%.1f, %.1f)' % (waypoints[0,0], -waypoints[0,1], waypoints[1,0], -waypoints[1,1])
-        display_data['notice'] = "Notice: %s" % last_notice
-        surface = self._hic.run_interface(display_data)
-        tick_data['surface'] = surface
+        # === UI / display ===
+        # === UI / display (guarded for headless) ===
+        if self._hic is not None:
+            display_data = {}
+            display_data["rgb_front"]  = cv2.resize(tick_data["rgb_front"], (1200, 900))
+            display_data["rgb_left"]   = cv2.resize(tick_data["rgb_left"], (280, 210))
+            display_data["rgb_right"]  = cv2.resize(tick_data["rgb_right"], (280, 210))
+            display_data["rgb_center"] = cv2.resize(tick_data["rgb_front"][330:570, 480:720], (210, 210))
+            display_data["instruction"] = (
+                f"Instruction: [Misleading] {model_in['text_input'][0]}"
+                if self.active_misleading_instruction
+                else f"Instruction: {model_in['text_input'][0]}"
+            )
+            display_data["time"] = f"Time: {timestamp:.3f}. Frames: {len(self.visual_feature_buffer)}. End prob: {end_prob:.2f}"
+            display_data["meta_control"] = f"Throttle: {control.throttle:.2f}. Steer: {control.steer:.2f}. Brake: {control.brake:.2f}"
+            display_data["waypoints"] = f"Waypoints: ({waypoints[0,0]:.1f}, {-waypoints[0,1]:.1f}), ({waypoints[1,0]:.1f}, {-waypoints[1,1]:.1f})"
+            display_data["notice"] = f"Notice: {last_notice}"
 
+            surface = self._hic.run_interface(display_data)
+            tick_data["surface"] = surface
+
+        # Save only if we actually rendered a surface
+        if SAVE_PATH is not None and "surface" in tick_data:
+            self.save(tick_data)
+
+        # reuse previous control on skipped frames
         if self.step % 2 != 0 and self.step > 4:
             control = self.prev_control
         else:
             self.prev_control = control
 
-        if SAVE_PATH is not None:
-            self.save(tick_data)
-
         return control
 
+
+
     def save(self, tick_data):
+        if "surface" not in tick_data:
+            return
         frame = (self.step - 20)
         Image.fromarray(tick_data["surface"]).save(
             self.save_path / "meta" / ("%04d.jpg" % frame)

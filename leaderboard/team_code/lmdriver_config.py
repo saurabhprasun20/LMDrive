@@ -20,11 +20,18 @@ class GlobalConfig:
     brake_ratio = 1.1  # ratio of speed to desired speed at which brake is triggered
     clip_delta = 0.35  # maximum change in speed input to logitudinal controller
 
-    llm_model = '/data/llava-v1.5-7b'
-    preception_model = 'memfuser_baseline_e1d3_return_feature'
-    preception_model_ckpt = 'sensor_pretrain.pth.tar.r50'
-    lmdrive_ckpt = 'lmdrive_llava.pth'
+    preception_model = "resnet50"          # keep as the repo expects; 'resnet50' is correct for R50
+    preception_model_ckpt = ""
 
+    # final LMDrive policy
+    lmdrive_ckpt = "/home/prasun/Downloads/workspace/LMDrive/ckpts/LMDrive-llava-v1.5-7b-v1.0/llava-v1.5-checkpoint.pth"
+
+    # base LLM (REQUIRED): download & point this to the base model dir
+    # e.g., if you do:
+    #   huggingface-cli download liuhaotian/llava-v1.5-7b --local-dir /home/prasun/Downloads/workspace/LMDrive/ckpts/llm_base
+    # then set:
+    llm_model = "/home/prasun/Downloads/workspace/LMDrive/ckpts/llm_base"
+    
     agent_use_notice = False
     sample_rate = 2
 
