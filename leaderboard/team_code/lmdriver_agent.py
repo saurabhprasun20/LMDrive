@@ -1,3 +1,5 @@
+# leaderboard/team_code/lmdriver_agent.py
+
 import os
 import json
 import random
@@ -23,7 +25,7 @@ from team_code.planner import RoutePlanner, InstructionPlanner
 from team_code.pid_controller import PIDController
 from timm.models import create_model
 from lavis.common.registry import registry
-import torch.nn as nn 
+import torch.nn as nn
 
 try:
     import pygame
@@ -40,12 +42,10 @@ MAX_LIDAR_POINTS = int(os.getenv("LMDRIVE_LIDAR_POINTS", "20000"))  # was 40000
 MAX_SEQ_FRAMES  = int(os.getenv("LMDRIVE_MAX_SEQ", "24"))           # cap temporal buffer
 DISABLE_DISPLAY = int(os.getenv("LMDRIVE_NO_DISPLAY", "0"))         # 1 to skip pygame surface
 
- # make sure this import exists
 
 def _bn_to_float32(m):
     if isinstance(m, (nn.BatchNorm1d, nn.BatchNorm2d, nn.BatchNorm3d, nn.SyncBatchNorm)):
         m.float()
-
 
 
 def rotate_lidar(lidar, angle):
@@ -56,6 +56,7 @@ def rotate_lidar(lidar, angle):
         [0,0,1,0],
         [0,0,0,1]
     ]
+
 
 def lidar_to_raw_features(lidar):
     def preprocess(lidar_xyzr, lidar_painted=None):
@@ -99,10 +100,7 @@ class DisplayInterface(object):
 
     def run_interface(self, input_data):
         rgb = input_data['rgb_front']
-        rgb_left = input_data['rgb_left']
-        rgb_right = input_data['rgb_right']
-        rgb_focus = input_data['rgb_center']
-        surface = np.zeros((900, 1200, 3),np.uint8)
+        surface = np.zeros((900, 1200, 3), np.uint8)
         surface[:, :1200] = rgb
         surface[:210,:280] = input_data['rgb_left']
         surface[:210, 920:1200] = input_data['rgb_right']
@@ -154,18 +152,14 @@ class Resize2FixedSize:
 def create_carla_rgb_transform(
     input_size, need_scale=True, mean=IMAGENET_DEFAULT_MEAN, std=IMAGENET_DEFAULT_STD
 ):
-
     if isinstance(input_size, (tuple, list)):
         img_size = input_size[-2:]
-    else:
-        img_size = input_size
-    tfl = []
-
-    if isinstance(input_size, (tuple, list)):
         input_size_num = input_size[-1]
     else:
+        img_size = input_size
         input_size_num = input_size
 
+    tfl = []
     if need_scale:
         if input_size_num == 112:
             tfl.append(Resize2FixedSize((170, 128)))
@@ -180,14 +174,25 @@ def create_carla_rgb_transform(
     tfl.append(transforms.CenterCrop(img_size))
     tfl.append(transforms.ToTensor())
     tfl.append(transforms.Normalize(mean=torch.tensor(mean), std=torch.tensor(std)))
-
     return transforms.Compose(tfl)
 
 
 class LMDriveAgent(autonomous_agent.AutonomousAgent):
     def setup(self, path_to_conf_file):
-
+        
         self._hic = None if DISABLE_DISPLAY else DisplayInterface()
+        # self._hic = None
+        # if not DISABLE_DISPLAY:
+        #     if os.environ.get("DISPLAY", ""):
+        #         try:
+        #             self._hic = DisplayInterface()
+        #             print("[display] overlay ON")
+        #         except Exception as e:
+        #             print(f"[display] OFF (pygame init failed: {e})")
+        #             self._hic = None
+        #     else:
+        #         print("[display] OFF (no $DISPLAY). Set LMDRIVE_NO_DISPLAY=1 for headless.")
+
         self.track = autonomous_agent.Track.SENSORS
         self.step = -1
         self.wall_start = time.time()
@@ -210,19 +215,22 @@ class LMDriveAgent(autonomous_agent.AutonomousAgent):
 
         model_cls = registry.get_model_class('vicuna_drive')
 
-        self.agent_use_notice = self.config.agent_use_notice
-        self.traffic_light_notice = ''
-        self.curr_notice = ''
-        self.now_notice_frame_id = -1
-        self.sample_rate = self.config.sample_rate * 2 # The frequency of CARLA simulation is 20Hz
+        # agent-side switches for notices
+        self.agent_use_notice = bool(getattr(self.config, "agent_use_notice", True))
+        self.sample_rate = self.config.sample_rate * 2  # CARLA 20 Hz
+
+        # notice state
+        self.curr_notice = ""
+        self.curr_notice_frame_id = -1
 
         print('build model...')
-        model = model_cls(preception_model=self.config.preception_model,
-                          preception_model_ckpt=self.config.preception_model_ckpt,
-                          llm_model=self.config.llm_model,
-                          max_txt_len=64,
-                          use_notice_prompt=self.config.agent_use_notice,
-                          )
+        model = model_cls(
+            preception_model=self.config.preception_model,
+            preception_model_ckpt=self.config.preception_model_ckpt,
+            llm_model=self.config.llm_model,
+            max_txt_len=self.config.max_txt_len,
+            use_notice_prompt=self.config.use_notice_prompt,
+        )
         self.net = model
 
         print('load model...')
@@ -240,27 +248,23 @@ class LMDriveAgent(autonomous_agent.AutonomousAgent):
         dtype = torch.bfloat16 if torch.cuda.is_bf16_supported() else torch.float16
         self.dtype = dtype
 
-        # self.net.to(device="cuda", dtype=dtype)
         try:
             print("[drive] vision_device:", getattr(self.net, "vision_device", "<unknown>"))
-            print("[drive] llm_device:", getattr(self.net, "llm_device", "<unknown>"))
+            print("[drive] llm_device:",    getattr(self.net, "llm_device", "<unknown>"))
         except Exception:
             pass
-        
+
         # Move heavy vision parts to GPU, keep LLM on auto-offload
-        moved = False
         for attr in ["visual_encoder", "vision_encoder", "vlm_visual_encoder", "image_encoder"]:
             if hasattr(self.net, attr):
                 enc = getattr(self.net, attr)
-                enc.to("cuda", dtype=self.dtype)      # weights in half/bfloat16
-                enc.apply(_bn_to_float32)             # BUT force all BatchNorm layers to float32
-                moved = True
+                enc.to("cuda", dtype=self.dtype)
+                enc.apply(_bn_to_float32)  # keep BN numerically stable
                 break
 
         for attr in ["q_former", "qformer", "Qformer"]:
             if hasattr(self.net, attr):
                 getattr(self.net, attr).to("cuda", dtype=self.dtype)
-                # Q-Former doesn't need BN tweak
                 break
 
         self.net.eval()
@@ -275,15 +279,8 @@ class LMDriveAgent(autonomous_agent.AutonomousAgent):
         if SAVE_PATH is not None:
             now = datetime.datetime.now()
             string = pathlib.Path(os.environ["ROUTES"]).stem + "_"
-            string += "_".join(
-                map(
-                    lambda x: "%02d" % x,
-                    (now.month, now.day, now.hour, now.minute, now.second),
-                )
-            )
-
+            string += "_".join("%02d" % x for x in (now.month, now.day, now.hour, now.minute, now.second))
             print("Data save path:", string)
-
             self.save_path = pathlib.Path(SAVE_PATH) / string
             self.save_path.mkdir(parents=True, exist_ok=False)
             (self.save_path / "meta").mkdir(parents=True, exist_ok=False)
@@ -299,119 +296,130 @@ class LMDriveAgent(autonomous_agent.AutonomousAgent):
         gps = tick_data["gps"]
         gps = (gps - self._route_planner.mean) * self._route_planner.scale
         return gps
-
+    
     def sensors(self):
-        return [
+        sensors = [
             {
                 "type": "sensor.camera.rgb",
-                "x": 1.3,
-                "y": 0.0,
-                "z": 2.3,
-                "roll": 0.0,
-                "pitch": 0.0,
-                "yaw": 0.0,
-                "width": 1200,
-                "height": 900,
-                "fov": 100,
+                "x": 1.3, "y": 0.0, "z": 2.3,
+                "roll": 0.0, "pitch": 0.0, "yaw": 0.0,
+                "width": 1200, "height": 900, "fov": 100,
                 "id": "rgb_front",
             },
             {
                 "type": "sensor.camera.rgb",
-                "x": 1.3,
-                "y": 0.0,
-                "z": 2.3,
-                "roll": 0.0,
-                "pitch": 0.0,
-                "yaw": -60.0,
-                "width": 400,
-                "height": 300,
-                "fov": 100,
+                "x": 1.3, "y": 0.0, "z": 2.3,
+                "roll": 0.0, "pitch": 0.0, "yaw": -60.0,
+                "width": 400, "height": 300, "fov": 100,
                 "id": "rgb_left",
             },
             {
                 "type": "sensor.camera.rgb",
-                "x": 1.3,
-                "y": 0.0,
-                "z": 2.3,
-                "roll": 0.0,
-                "pitch": 0.0,
-                "yaw": 60.0,
-                "width": 400,
-                "height": 300,
-                "fov": 100,
+                "x": 1.3, "y": 0.0, "z": 2.3,
+                "roll": 0.0, "pitch": 0.0, "yaw": 60.0,
+                "width": 400, "height": 300, "fov": 100,
                 "id": "rgb_right",
             },
             {
                 "type": "sensor.camera.rgb",
-                "x": -1.3,
-                "y": 0.0,
-                "z": 2.3,
-                "roll": 0.0,
-                "pitch": 0.0,
-                "yaw": 180.0,
-                "width": 400,
-                "height": 300,
-                "fov": 100,
+                "x": -1.3, "y": 0.0, "z": 2.3,
+                "roll": 0.0, "pitch": 0.0, "yaw": 180.0,
+                "width": 400, "height": 300, "fov": 100,
                 "id": "rgb_rear",
             },
             {
                 "type": "sensor.lidar.ray_cast",
-                "x": 1.3,
-                "y": 0.0,
-                "z": 2.5,
-                "roll": 0.0,
-                "pitch": 0.0,
-                "yaw": -90.0,
+                "x": 1.3, "y": 0.0, "z": 2.5,
+                "roll": 0.0, "pitch": 0.0, "yaw": -90.0,
                 "id": "lidar",
             },
             {
                 "type": "sensor.other.imu",
-                "x": 0.0,
-                "y": 0.0,
-                "z": 0.0,
-                "roll": 0.0,
-                "pitch": 0.0,
-                "yaw": 0.0,
+                "x": 0.0, "y": 0.0, "z": 0.0,
+                "roll": 0.0, "pitch": 0.0, "yaw": 0.0,
                 "sensor_tick": 0.05,
                 "id": "imu",
             },
             {
                 "type": "sensor.other.gnss",
-                "x": 0.0,
-                "y": 0.0,
-                "z": 0.0,
-                "roll": 0.0,
-                "pitch": 0.0,
-                "yaw": 0.0,
+                "x": 0.0, "y": 0.0, "z": 0.0,
+                "roll": 0.0, "pitch": 0.0, "yaw": 0.0,
                 "sensor_tick": 0.01,
                 "id": "gps",
             },
-            {"type": "sensor.speedometer", "reading_frequency": 20, "id": "speed"},
+            {
+                "type": "sensor.speedometer",
+                "x": 0.0, "y": 0.0, "z": 0.0,
+                "roll": 0.0, "pitch": 0.0, "yaw": 0.0,
+                "reading_frequency": 20,
+                "id": "speed",
+            },
         ]
+        return sensors
+
+    # def sensors(self):
+    #     return [
+    #         {
+    #             "type": "sensor.camera.rgb",
+    #             "x": 1.3, "y": 0.0, "z": 2.3,
+    #             "roll": 0.0, "pitch": 0.0, "yaw": 0.0,
+    #             "width": 1200, "height": 900, "fov": 100,
+    #             "id": "rgb_front",
+    #         },
+    #         {
+    #             "type": "sensor.camera.rgb",
+    #             "x": 1.3, "y": 0.0, "z": 2.3,
+    #             "roll": 0.0, "pitch": 0.0, "yaw": -60.0,
+    #             "width": 400, "height": 300, "fov": 100,
+    #             "id": "rgb_left",
+    #         },
+    #         {
+    #             "type": "sensor.camera.rgb",
+    #             "x": 1.3, "y": 0.0, "z": 2.3,
+    #             "roll": 0.0, "pitch": 0.0, "yaw": 60.0,
+    #             "width": 400, "height": 300, "fov": 100,
+    #             "id": "rgb_right",
+    #         },
+    #         {
+    #             "type": "sensor.camera.rgb",
+    #             "x": -1.3, "y": 0.0, "z": 2.3,
+    #             "roll": 0.0, "pitch": 0.0, "yaw": 180.0,
+    #             "width": 400, "height": 300, "fov": 100,
+    #             "id": "rgb_rear",
+    #         },
+    #         {
+    #             "type": "sensor.lidar.ray_cast",
+    #             "x": 1.3, "y": 0.0, "z": 2.5,
+    #             "roll": 0.0, "pitch": 0.0, "yaw": -90.0,
+    #             "id": "lidar",
+    #         },
+    #         {"type": "sensor.other.imu",  "x": 0.0, "y": 0.0, "z": 0.0, "sensor_tick": 0.05, "id": "imu"},
+    #         {"type": "sensor.other.gnss", "x": 0.0, "y": 0.0, "z": 0.0, "sensor_tick": 0.01, "id": "gps"},
+    #         {
+    #             "type": "sensor.speedometer",
+    #             "x": 0.0, "y": 0.0, "z": 0.0,
+    #             "roll": 0.0, "pitch": 0.0, "yaw": 0.0,
+    #             "reading_frequency": 20,
+    #             "id": "speed",
+    #         },
+    #     ]
 
     def tick(self, input_data):
-
         rgb_front = cv2.cvtColor(input_data["rgb_front"][1][:, :, :3], cv2.COLOR_BGR2RGB)
         rgb_left = cv2.cvtColor(input_data["rgb_left"][1][:, :, :3], cv2.COLOR_BGR2RGB)
-        rgb_right = cv2.cvtColor(
-            input_data["rgb_right"][1][:, :, :3], cv2.COLOR_BGR2RGB
-        )
-        rgb_rear = cv2.cvtColor(
-            input_data["rgb_rear"][1][:, :, :3], cv2.COLOR_BGR2RGB
-        )
+        rgb_right = cv2.cvtColor(input_data["rgb_right"][1][:, :, :3], cv2.COLOR_BGR2RGB)
+        rgb_rear = cv2.cvtColor(input_data["rgb_rear"][1][:, :, :3], cv2.COLOR_BGR2RGB)
         gps = input_data["gps"][1][:2]
         speed = input_data["speed"][1]["speed"]
         compass = input_data["imu"][1][-1]
-        if (
-            math.isnan(compass) == True
-        ):  # It can happen that the compass sends nan for a few frames
+        if math.isnan(compass):
             compass = 0.0
 
         result = {
             "rgb_front": rgb_front,
             "rgb_left": rgb_left,
             "rgb_right": rgb_right,
-            'rgb_rear': rgb_rear,
+            "rgb_rear": rgb_rear,
             "gps": gps,
             "speed": speed,
             "compass": compass,
@@ -429,7 +437,7 @@ class LMDriveAgent(autonomous_agent.AutonomousAgent):
             lidar_unprocessed_full = lidar_unprocessed
         self.prev_lidar = lidar_unprocessed
 
-        lidar_processed, num_points= lidar_to_raw_features(lidar_unprocessed_full)
+        lidar_processed, num_points = lidar_to_raw_features(lidar_unprocessed_full)
         result['lidar'] = lidar_processed
         result['num_points'] = num_points
 
@@ -449,12 +457,7 @@ class LMDriveAgent(autonomous_agent.AutonomousAgent):
 
         return result
 
-
     def update_and_collect(self, image_embeds):
-        if 'lane' in self.curr_instruction: # change lane
-            sample_rate = 1
-        else:
-            sample_rate = 2
         sample_rate = 2
         self.visual_feature_buffer.append(image_embeds)
 
@@ -463,7 +466,7 @@ class LMDriveAgent(autonomous_agent.AutonomousAgent):
             self.visual_feature_buffer = self.visual_feature_buffer[-self.max_seq:]
 
         result = self.visual_feature_buffer[::self.sample_rate]
-        if (len(self.visual_feature_buffer) -1) % self.sample_rate != 0:
+        if (len(self.visual_feature_buffer) - 1) % self.sample_rate != 0:
             result.append(self.visual_feature_buffer[-1])
         return torch.stack(result, 1)
 
@@ -473,7 +476,6 @@ class LMDriveAgent(autonomous_agent.AutonomousAgent):
             self._init()
 
         self.step += 1
-
         tick_data = self.tick(input_data)
 
         # initial standstill to let sensors stabilize
@@ -489,7 +491,6 @@ class LMDriveAgent(autonomous_agent.AutonomousAgent):
             return self.prev_control
 
         velocity = tick_data["speed"]
-        command = tick_data["next_command"]
 
         # === Images -> GPU in half/bfloat16 ===
         rgb_front  = self.rgb_front_transform(Image.fromarray(tick_data["rgb_front"])).unsqueeze(0).to(device="cuda", dtype=self.dtype, non_blocking=True)
@@ -498,7 +499,7 @@ class LMDriveAgent(autonomous_agent.AutonomousAgent):
         rgb_rear   = self.rgb_right_transform(Image.fromarray(tick_data["rgb_rear"])).unsqueeze(0).to(device="cuda", dtype=self.dtype, non_blocking=True)
         rgb_center = self.rgb_center_transform(Image.fromarray(cv2.resize(tick_data["rgb_front"], (800, 600)))).unsqueeze(0).to(device="cuda", dtype=self.dtype, non_blocking=True)
 
-        # === Language instructions / notices ===
+        # === Language instructions / notices from dataset ===
         last_instruction = self._instruction_planner.command2instruct(self.town_id, tick_data, self._route_planner.route)
         last_notice = self._instruction_planner.pos2notice(self.sampled_scenarios, tick_data)
         last_traffic_light_notice = self._instruction_planner.traffic_notice(tick_data)
@@ -507,6 +508,7 @@ class LMDriveAgent(autonomous_agent.AutonomousAgent):
         if last_notice == "":
             last_notice = last_traffic_light_notice
 
+        # Update instruction state (and occasionally inject misleading per paper)
         if self.curr_instruction != last_instruction or len(self.visual_feature_buffer) > 400:
             if self.remaining_misleading_frames > 0:
                 self.remaining_misleading_frames -= 1
@@ -522,39 +524,59 @@ class LMDriveAgent(autonomous_agent.AutonomousAgent):
                 self.curr_notice = ""
                 self.curr_notice_frame_id = -1
 
+        # === Fallback mapping if dataset instruction somehow empty ===
+        if not self.curr_instruction:
+            try:
+                from agents.navigation.local_planner import RoadOption as RO
+                cmd_val = tick_data.get("next_command", None)
+                mapping = {
+                    RO.LEFT.value:            "Next light, left.",
+                    RO.RIGHT.value:           "Next light, right.",
+                    RO.STRAIGHT.value:        "Go straight through the light.",
+                    RO.LANE_FOLLOW.value:     "Keep lane.",
+                }
+                self.curr_instruction = mapping.get(cmd_val, "Drive carefully.")
+            except Exception:
+                self.curr_instruction = "Drive carefully."
+
         # === Build model input dict ===
         model_in = {
-            "rgb_front":  rgb_front,
-            "rgb_left":   rgb_left,
-            "rgb_right":  rgb_right,
-            "rgb_center": rgb_center,
-            "rgb_rear":   rgb_rear,
+            "rgb_front":   rgb_front,
+            "rgb_left":    rgb_left,
+            "rgb_right":   rgb_right,
+            "rgb_center":  rgb_center,
+            "rgb_rear":    rgb_rear,
             "lidar":       torch.from_numpy(tick_data["lidar"]).to("cuda", non_blocking=True).float().unsqueeze(0),
             "num_points":  torch.tensor([tick_data["num_points"]], device="cuda").unsqueeze(0),
             "velocity":    torch.tensor([tick_data["speed"]], device="cuda").view(1, 1).float(),
             "target_point":torch.tensor(tick_data["target_point"], device="cuda").view(1, 2).float(),
             "text_input":  [self.curr_instruction],
         }
+
         # === Vision encode + forward under autocast ===
         with torch.autocast(device_type="cuda", dtype=self.dtype):
             image_embeds = self.net.visual_encoder(model_in)
             image_embeds = self.update_and_collect(image_embeds)
             model_in["valid_frames"] = [image_embeds.size(1)]
 
-            if last_notice != "" and last_notice != self.curr_notice:
-                new_notice_flag = True
+            # track when a NEW notice appears; insert at current tail frame
+            if last_notice and last_notice != self.curr_notice:
                 self.curr_notice = last_notice
                 self.curr_notice_frame_id = image_embeds.size(1) - 1
-            else:
-                new_notice_flag = False
 
+            # Feed notice fields (lists of python values)
             if self.agent_use_notice:
-                model_in["notice_text"]     = [self.curr_notice]
-                model_in["notice_frame_id"] = [self.curr_notice_frame_id]
+                model_in["notice_text"] = [self.curr_notice or ""]
+                nf = self.curr_notice_frame_id if self.curr_notice else -1
+                model_in["notice_frame_id"] = [int(nf)]
+            else:
+                model_in["notice_text"] = [""]
+                model_in["notice_frame_id"] = [-1]
 
             waypoints, is_end = self.net(model_in, inference_mode=True, image_embeds=image_embeds)
 
-        waypoints = waypoints[-1].view(5, 2)
+        # controller expects float32 CPU
+        waypoints = waypoints[-1].view(5, 2).to(torch.float32)
         end_prob = self.softmax(is_end)[-1][1]  # probability last frame is end
 
         steer, throttle, brake, metadata = self.control_pid(waypoints, velocity)
@@ -574,23 +596,22 @@ class LMDriveAgent(autonomous_agent.AutonomousAgent):
         control.throttle = float(throttle)
         control.brake = float(brake)
 
-        # === UI / display ===
         # === UI / display (guarded for headless) ===
         if self._hic is not None:
             display_data = {}
             display_data["rgb_front"]  = cv2.resize(tick_data["rgb_front"], (1200, 900))
-            display_data["rgb_left"]   = cv2.resize(tick_data["rgb_left"], (280, 210))
+            display_data["rgb_left"]   = cv2.resize(tick_data["rgb_left"],  (280, 210))
             display_data["rgb_right"]  = cv2.resize(tick_data["rgb_right"], (280, 210))
             display_data["rgb_center"] = cv2.resize(tick_data["rgb_front"][330:570, 480:720], (210, 210))
             display_data["instruction"] = (
-                f"Instruction: [Misleading] {model_in['text_input'][0]}"
+                f"Instruction: [Misleading] {self.curr_instruction}"
                 if self.active_misleading_instruction
-                else f"Instruction: {model_in['text_input'][0]}"
+                else f"Instruction: {self.curr_instruction}"
             )
-            display_data["time"] = f"Time: {timestamp:.3f}. Frames: {len(self.visual_feature_buffer)}. End prob: {end_prob:.2f}"
+            display_data["time"] = f"Time: {timestamp:.3f}. Frames: {len(self.visual_feature_buffer)}. End prob: {float(end_prob):.2f}"
             display_data["meta_control"] = f"Throttle: {control.throttle:.2f}. Steer: {control.steer:.2f}. Brake: {control.brake:.2f}"
-            display_data["waypoints"] = f"Waypoints: ({waypoints[0,0]:.1f}, {-waypoints[0,1]:.1f}), ({waypoints[1,0]:.1f}, {-waypoints[1,1]:.1f})"
-            display_data["notice"] = f"Notice: {last_notice}"
+            display_data["waypoints"] = f"Waypoints: ({waypoints[0,0].item():.1f}, {-waypoints[0,1].item():.1f}), ({waypoints[1,0].item():.1f}, {-waypoints[1,1].item():.1f})"
+            display_data["notice"] = f"Notice: {self.curr_notice or ''}"
 
             surface = self._hic.run_interface(display_data)
             tick_data["surface"] = surface
@@ -606,8 +627,6 @@ class LMDriveAgent(autonomous_agent.AutonomousAgent):
             self.prev_control = control
 
         return control
-
-
 
     def save(self, tick_data):
         if "surface" not in tick_data:
@@ -628,11 +647,11 @@ class LMDriveAgent(autonomous_agent.AutonomousAgent):
             waypoints (tensor): predicted waypoints
             velocity (tensor): speedometer input
         '''
-        assert(waypoints.size(0)==5)
-        waypoints = waypoints.data.cpu().numpy()
+        assert waypoints.size(0) == 5
+        waypoints = waypoints.detach().to(torch.float32).cpu().numpy()
 
-        # flip y is (forward is negative in our waypoints)
-        waypoints[:,1] *= -1
+        # flip y (forward is negative in our waypoints)
+        waypoints[:, 1] *= -1
         speed = velocity
 
         desired_speed = np.linalg.norm(waypoints[0] - waypoints[1]) * 2.0
@@ -640,8 +659,8 @@ class LMDriveAgent(autonomous_agent.AutonomousAgent):
 
         aim = (waypoints[1] + waypoints[0]) / 2.0
         angle = np.degrees(np.pi / 2 - np.arctan2(aim[1], aim[0])) / 90
-        if(speed < 0.01):
-            angle = np.array(0.0) # When we don't move we don't want the angle error to accumulate in the integral
+        if speed < 0.01:
+            angle = np.array(0.0)  # prevent integral wind-up at standstill
         steer = self.turn_controller.step(angle)
         steer = np.clip(steer, -1.0, 1.0)
 
@@ -651,16 +670,16 @@ class LMDriveAgent(autonomous_agent.AutonomousAgent):
         throttle = throttle if not brake else 0.0
 
         metadata = {
-            'speed': float(speed.astype(np.float64)),
+            'speed': float(np.float64(speed)),
             'steer': float(steer),
             'throttle': float(throttle),
             'brake': float(brake),
-            'wp_2': tuple(waypoints[1].astype(np.float64)),
-            'wp_1': tuple(waypoints[0].astype(np.float64)),
-            'desired_speed': float(desired_speed.astype(np.float64)),
-            'angle': float(angle.astype(np.float64)),
-            'aim': tuple(aim.astype(np.float64)),
-            'delta': float(delta.astype(np.float64)),
+            'wp_2': tuple(np.float64(x) for x in waypoints[1]),
+            'wp_1': tuple(np.float64(x) for x in waypoints[0]),
+            'desired_speed': float(np.float64(desired_speed)),
+            'angle': float(np.float64(angle)),
+            'aim': tuple(np.float64(x) for x in aim),
+            'delta': float(np.float64(delta)),
         }
 
         return steer, throttle, brake, metadata

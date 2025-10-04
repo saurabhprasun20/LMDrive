@@ -17,6 +17,12 @@ from peft import LoraConfig, get_peft_model
 from lavis.common.registry import registry
 from lavis.models.blip2_models.blip2 import Blip2Base, disabled_train
 from timm import create_model
+from transformers import AutoTokenizer, AutoModelForCausalLM
+try:
+    # available only after you installed bitsandbytes
+    from transformers import BitsAndBytesConfig
+except Exception:
+    BitsAndBytesConfig = None
 
 
 class LayerNorm(nn.LayerNorm):
@@ -66,11 +72,22 @@ class Blip2VicunaDrive(Blip2Base):
         split_section_num_for_visual_encoder=2,  # save gpu memory
     ):
         super().__init__()
-        from transformers import LlamaTokenizer
-        from lavis.models.blip2_models.modeling_llama import LlamaForCausalLM
-        from lavis.models.blip2_models.modeling_opt import OPTForCausalLM, OPTConfig
-        from transformers import AutoTokenizer
-        from transformers import AutoModelForCausalLM  # noqa: F401 (kept for parity)
+
+        import os
+        import logging
+        import torch
+        import torch.nn as nn
+        from transformers import AutoTokenizer, AutoModelForCausalLM
+
+        # optional imports used only when quantization is requested
+        try:
+            from transformers import BitsAndBytesConfig
+        except Exception:
+            BitsAndBytesConfig = None
+
+        # keep lavis imports available for other pieces
+        from lavis.common.registry import registry
+        from lavis.models.blip2_models.blip2 import disabled_train
 
         self.use_extra_prompt = use_extra_prompt
         self.use_notice_prompt = use_notice_prompt
@@ -82,24 +99,26 @@ class Blip2VicunaDrive(Blip2Base):
         self.has_lora = has_lora
         self.split_section_num_for_visual_encoder = split_section_num_for_visual_encoder
 
-        # ---- Decide devices/dtypes for subsystems ----
-        # Vision on CUDA if available; LLM on CPU by default to save VRAM.
+        # -------------------- devices & dtypes --------------------
+        # Vision always on CUDA if available; keep BN numerically stable later in the agent.
         self.vision_device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-        self.llm_device = torch.device(
-            "cpu" if os.getenv("LMDRIVE_LLM_CPU", "1") == "1" or not torch.cuda.is_available()
-            else "cuda"
-        )
         vision_dtype = torch.float16 if self.vision_device.type == "cuda" else torch.float32
-        llm_dtype = torch.float32 if self.llm_device.type == "cpu" else torch.float16
 
-        # visual encoder
-        self.visual_encoder = create_model(preception_model)  # TODO with timm
+        # LLM loading mode (controlled by env; defaults to CPU to be safe)
+        #   LMDRIVE_LLM_MODE = "cpu" | "fp16" | "int8" | "int4"
+        llm_mode = os.getenv("LMDRIVE_LLM_MODE", "cpu").lower().strip()
+        if llm_mode not in {"cpu", "fp16", "int8", "int4"}:
+            llm_mode = "cpu"
+
+        # -------------------- visual encoder --------------------
+        from timm import create_model as timm_create_model
+        self.visual_encoder = timm_create_model(preception_model)
         self.ln_vision = LayerNorm(self.visual_encoder.num_features)
 
-        # ---------- OPTIONAL PRETRAIN LOADING (robust & non-fatal) ----------
-        if load_pretrained:
+        # (optional) preload vision weights robustly
+        if load_pretrained and preception_model_ckpt:
             pretrain_weights = None
-            if preception_model_ckpt:
+            try:
                 if os.path.isfile(preception_model_ckpt):
                     blob = torch.load(preception_model_ckpt, map_location="cpu", weights_only=False)
                     if isinstance(blob, dict) and "state_dict" in blob:
@@ -108,12 +127,10 @@ class Blip2VicunaDrive(Blip2Base):
                         pretrain_weights = blob["model"]
                     elif isinstance(blob, dict):
                         pretrain_weights = blob
-                    else:
-                        print("[drive] WARNING: checkpoint format not dict; skipping.")
                 else:
                     print("[drive] WARNING: preception_model_ckpt not found:", preception_model_ckpt)
-            else:
-                print("[drive] No preception_model_ckpt provided — skipping preload.")
+            except Exception as e:
+                print("[drive] WARNING: failed to read vision ckpt:", e)
 
             if pretrain_weights:
                 try:
@@ -128,49 +145,91 @@ class Blip2VicunaDrive(Blip2Base):
                         print(f"[drive] Non-strict load OK (missing={miss}, unexpected={unex}).")
                     except Exception as e2:
                         print("[drive] ERROR: non-strict load failed; continuing without weights:", e2)
-        # -----------------------------------------------------------------
 
-        # Freeze visual encoder if requested
         if freeze_vit:
-            for name, param in self.visual_encoder.named_parameters():
+            for name, p in self.visual_encoder.named_parameters():
                 if not self.freeze_decoder_of_visual_encoder:
                     if "decoder" not in name:
-                        param.requires_grad = False
+                        p.requires_grad = False
                 else:
-                    param.requires_grad = False
+                    p.requires_grad = False
             self.visual_encoder = self.visual_encoder.eval()
             self.visual_encoder.train = disabled_train
             logging.info("freeze vision encoder")
 
-        # Move vision modules to vision_device
+        # move vision modules
         self.visual_encoder.to(self.vision_device, dtype=vision_dtype)
         self.ln_vision.to(self.vision_device, dtype=vision_dtype)
 
-        # ---- Load LLM on chosen device/dtype ----
-        if "opt" in llm_model:
-            self.llm_tokenizer = AutoTokenizer.from_pretrained(
-                llm_model, use_fast=False, truncation_side="left"
-            )
-            self.llm_model = OPTForCausalLM.from_pretrained(
-                llm_model, torch_dtype=llm_dtype, low_cpu_mem_usage=True
-            )
-        else:
-            self.llm_tokenizer = LlamaTokenizer.from_pretrained(
-                llm_model, use_fast=False, truncation_side="left"
-            )
-            self.llm_model = LlamaForCausalLM.from_pretrained(
-                llm_model, torch_dtype=llm_dtype, low_cpu_mem_usage=True
-            )
-
-        # Put the LLM on its target device (CPU by default)
-        self.llm_model.to(self.llm_device)
-
+        # -------------------- tokenizer --------------------
+        self.llm_tokenizer = AutoTokenizer.from_pretrained(llm_model, use_fast=False, truncation_side="left")
+        # add special tokens used by the original code
         self.llm_tokenizer.add_special_tokens({"pad_token": "[PAD]"})
         self.llm_tokenizer.add_special_tokens({"bos_token": "</s>"})
         self.llm_tokenizer.add_special_tokens({"eos_token": "</s>"})
         self.llm_tokenizer.add_special_tokens({"unk_token": "</s>"})
-        self.llm_model.resize_token_embeddings(len(self.llm_tokenizer))
 
+        # -------------------- LLM (quantizable, device_map aware) --------------------
+        quant_config = None
+        device_map = "auto"
+        torch_dtype = None
+
+        if llm_mode == "cpu":
+            device_map = {"": "cpu"}
+            torch_dtype = torch.float32
+            print("[drive] LLM mode: CPU fp32")
+        elif llm_mode == "fp16":
+            torch_dtype = torch.float16
+            device_map = "auto"
+            print("[drive] LLM mode: FP16 with device_map=auto")
+        elif llm_mode == "int8":
+            if BitsAndBytesConfig is None:
+                raise RuntimeError("LMDRIVE_LLM_MODE=int8 but BitsAndBytesConfig not available. "
+                                "Install a recent transformers + bitsandbytes.")
+            quant_config = BitsAndBytesConfig(load_in_8bit=True, llm_int8_threshold=6.0)
+            device_map = "auto"
+            print("[drive] LLM mode: INT8 (bitsandbytes) with device_map=auto")
+        elif llm_mode == "int4":
+            if BitsAndBytesConfig is None:
+                raise RuntimeError("LMDRIVE_LLM_MODE=int4 but BitsAndBytesConfig not available.")
+            # use bf16 if supported, else fp16 for compute
+            compute_dtype = torch.bfloat16 if torch.cuda.is_available() and torch.cuda.is_bf16_supported() else torch.float16
+            quant_config = BitsAndBytesConfig(
+                load_in_4bit=True,
+                bnb_4bit_quant_type="nf4",
+                bnb_4bit_use_double_quant=True,
+                bnb_4bit_compute_dtype=compute_dtype,
+            )
+            device_map = "auto"
+            print(f"[drive] LLM mode: INT4 (nf4, compute={compute_dtype}) with device_map=auto")
+
+        # Load the model via Transformers (works with quant + device_map)
+        self.llm_model = AutoModelForCausalLM.from_pretrained(
+            llm_model,
+            device_map=device_map,
+            torch_dtype=torch_dtype,
+            low_cpu_mem_usage=True,
+            quantization_config=quant_config,
+        )
+        self.llm_backbone = getattr(self.llm_model, "model", self.llm_model)  # LlamaModel
+
+
+        # resize embeddings to include newly added special tokens
+        self.llm_model.resize_token_embeddings(len(self.llm_tokenizer))
+        self.llm_model.eval()
+
+        # Keep a simple indicator for prints
+        try:
+            # If a single device, show it; otherwise 'auto'
+            self.llm_device = next(self.llm_model.parameters()).device
+            if device_map == "auto":
+                llm_device_print = "auto"
+            else:
+                llm_device_print = str(self.llm_device)
+        except Exception:
+            llm_device_print = "auto"
+
+        # -------------------- heads & Q-Former --------------------
         if self.has_gru_decoder:
             self.waypoints_fc = nn.Sequential(
                 nn.Linear(self.llm_model.config.hidden_size, self.llm_model.config.hidden_size),
@@ -193,18 +252,19 @@ class Blip2VicunaDrive(Blip2Base):
 
         if self.has_qformer:
             print("Loading Q-Former")
-            self.Qformer, self.query_tokens = self.init_Qformer(
-                4, self.visual_encoder.num_features
-            )
+            self.Qformer, self.query_tokens = self.init_Qformer(4, self.visual_encoder.num_features)
             self.Qformer.resize_token_embeddings(len(self.llm_tokenizer))
             self.Qformer.cls = None
-            # Move Q-former & query tokens to vision_device
+            # Place Q-Former & query tokens with the vision stack
             self.Qformer.to(self.vision_device, dtype=vision_dtype)
+            # ensure query_tokens remains a Parameter
+            if not isinstance(self.query_tokens, nn.Parameter):
+                self.query_tokens = nn.Parameter(self.query_tokens, requires_grad=False)
             with torch.no_grad():
                 self.query_tokens.data = self.query_tokens.data.to(self.vision_device, dtype=vision_dtype)
 
-
         if self.has_lora:
+            from peft import LoraConfig, get_peft_model
             loraconfig = LoraConfig(
                 r=16,
                 lora_alpha=32,
@@ -216,19 +276,22 @@ class Blip2VicunaDrive(Blip2Base):
             self.llm_model = get_peft_model(self.llm_model, loraconfig)
             self.llm_model.print_trainable_parameters()
         else:
-            for name, param in self.llm_model.named_parameters():
-                param.requires_grad = False
+            for _, p in self.llm_model.named_parameters():
+                p.requires_grad = False
 
-        self.llm_proj = nn.Linear(
-            self.Qformer.config.hidden_size, self.llm_model.config.hidden_size
-        )
-        # llm_proj should live with vision/Qformer until we hand off to LLM
+        self.llm_proj = nn.Linear(self.Qformer.config.hidden_size, self.llm_model.config.hidden_size)
+        # Keep projection with vision/Q-Former precision & device
         self.llm_proj.to(self.vision_device, dtype=vision_dtype)
 
         self.max_txt_len = max_txt_len
 
         self.waypoints_loss = torch.nn.L1Loss()
         self.end_loss = torch.nn.CrossEntropyLoss()
+
+        # Nice debug prints
+        print(f"[drive] vision_device: {self.vision_device}")
+        print(f"[drive] llm_device   : {llm_device_print}")
+
 
     def concat_text_image_input(
         self,
@@ -661,12 +724,35 @@ class Blip2VicunaDrive(Blip2Base):
             )
         wp_target_index = torch.tensor(wp_target_index, device=self.llm_device).long()
 
+      
         with self.maybe_autocast():
-            hidden_states = self.llm_model(
-                inputs_embeds=llm_inputs,
-                attention_mask=llm_attention_mask,
-                return_dict=False,
-            )
+            try:
+                outputs = self.llm_backbone(
+                    inputs_embeds=llm_inputs,
+                    attention_mask=llm_attention_mask,
+                    output_hidden_states=True,
+                    return_dict=True,
+                )
+                hidden_states = outputs.last_hidden_state    # [bs, seq_len, hidden]
+            except Exception:
+                # Fallback: some models only expose hidden states via the top module
+                outputs = self.llm_model(
+                    inputs_embeds=llm_inputs,
+                    attention_mask=llm_attention_mask,
+                    output_hidden_states=True,
+                    return_dict=True,
+                )
+                hidden_states = outputs.hidden_states[-1]    # [bs, seq_len, hidden]
+
+        # 🔽 Insert this block right here
+        head_dtype = hidden_states.dtype
+        if self.has_gru_decoder:
+            self.waypoints_fc.to(self.llm_device, dtype=head_dtype)
+            self.waypoints_predictor.to(self.llm_device, dtype=head_dtype)  # GRUCell
+            self.waypoints_output.to(self.llm_device, dtype=head_dtype)
+        else:
+            self.waypoints_predictor.to(self.llm_device, dtype=head_dtype)
+            self.end_predictor.to(self.llm_device, dtype=head_dtype)
 
         # predicted_waypoints: bs, seq_len, 10
         if self.has_gru_decoder:

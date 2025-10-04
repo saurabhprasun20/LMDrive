@@ -1,7 +1,6 @@
 # ---- LMDrive / CARLA 0.9.10.1 ----
 # Source this:  source env.lmdrive.sh
 
-# Do NOT set -e in a file you source.
 export CARLA_ROOT="$HOME/software/carla_0.9.10.1"
 
 # Repo root from this file’s location
@@ -24,6 +23,8 @@ _adds=(
   "$LMDRIVE_ROOT"
   "$LMDRIVE_ROOT/LAVIS"
   "$LMDRIVE_ROOT/vision_encoder"
+  "$CARLA_ROOT/PythonAPI"          # <-- added
+  "$CARLA_ROOT/PythonAPI/agents"   # <-- added
   "$CARLA_ROOT/PythonAPI/carla"
   ${egg:+$egg}
 )
@@ -32,14 +33,18 @@ _adds=(
 _clean=""
 IFS=':' read -r -a parts <<< "${PYTHONPATH:-}"
 for p in "${parts[@]}"; do
-  [[ -n "$p" && \
-     "$p" != "$SCENARIO_RUNNER_ROOT" && \
-     "$p" != "$LEADERBOARD_ROOT" && \
-     "$p" != "$LMDRIVE_ROOT" && \
-     "$p" != "$LMDRIVE_ROOT/LAVIS" && \
-     "$p" != "$LMDRIVE_ROOT/vision_encoder" && \
-     "$p" != "$CARLA_ROOT/PythonAPI/carla" && \
-     ! "$p" =~ [Cc][Aa][Rr][Ll][Aa].*\.egg$ ]] && _clean="${_clean:+$_clean:}$p"
+  if [[ -n "$p" && \
+        "$p" != "$SCENARIO_RUNNER_ROOT" && \
+        "$p" != "$LEADERBOARD_ROOT" && \
+        "$p" != "$LMDRIVE_ROOT" && \
+        "$p" != "$LMDRIVE_ROOT/LAVIS" && \
+        "$p" != "$LMDRIVE_ROOT/vision_encoder" && \
+        "$p" != "$CARLA_ROOT/PythonAPI" && \
+        "$p" != "$CARLA_ROOT/PythonAPI/agents" && \
+        "$p" != "$CARLA_ROOT/PythonAPI/carla" && \
+        ! "$p" =~ [Cc][Aa][Rr][Ll][Aa].*\.egg$ ]]; then
+    _clean="${_clean:+$_clean:}$p"
+  fi
 done
 for a in "${_adds[@]}"; do
   [[ -n "$a" ]] && _clean="${_clean:+$_clean:}$a"
