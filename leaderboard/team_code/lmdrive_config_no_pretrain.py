@@ -22,8 +22,8 @@ class GlobalConfig(_mod.GlobalConfig):
         )
 
         # unchanged
-        self.llm_model = "/home/prasun/Downloads/workspace/LMDrive/ckpts/llava-v1.5-7b"
-        # self.llm_model = "/home/prasun/ckpts/Llama-2-7b-hf"
+        # self.llm_model = "/home/prasun/Downloads/workspace/LMDrive/ckpts/llava-v1.5-7b"
+        self.llm_model = "/home/prasun/ckpts/Llama-2-7b-hf"
         self.lmdrive_ckpt = "/home/prasun/Downloads/workspace/LMDrive/ckpts/LMDrive-llava-v1.5-7b-v1.0/llava-v1.5-checkpoint.pth"
         # self.lmdrive_ckpt = "/home/prasun/Downloads/workspace/LMDrive/ckpts/LMDrive-llama-7b-v1.0/llama-7b-checkpoint.pth"
         self.use_notice_prompt = True      # tells the MODEL to splice notices
