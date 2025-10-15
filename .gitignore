@@ -1,2 +1,8 @@
 /ckpts
 /logs
+/results
+/data
+/eval
+__pycache__/
+*.py[cod]
+*$py.class

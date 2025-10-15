@@ -4,6 +4,10 @@ Requires Transformer 4.28 and above, implementation may change according the Lla
 import logging
 import string
 import os  # added
+# Hard-disable bitsandbytes .so override that can trigger segfaults
+os.environ.pop("BNB_CUDA_VERSION", None)
+os.environ.setdefault("BITSANDBYTES_NOWELCOME", "1")
+
 from packaging import version
 
 import torch
@@ -69,8 +73,9 @@ class Blip2VicunaDrive(Blip2Base):
         from transformers import LlamaTokenizer
         from lavis.models.blip2_models.modeling_llama import LlamaForCausalLM
         from lavis.models.blip2_models.modeling_opt import OPTForCausalLM, OPTConfig
-        from transformers import AutoTokenizer
-        from transformers import AutoModelForCausalLM  # noqa: F401 (kept for parity)
+        from transformers import AutoTokenizer, AutoModelForCausalLM, BitsAndBytesConfig
+
+        # (LLaVA imports are deferred & guarded below when needed)
 
         self.use_extra_prompt = use_extra_prompt
         self.use_notice_prompt = use_notice_prompt
@@ -83,14 +88,14 @@ class Blip2VicunaDrive(Blip2Base):
         self.split_section_num_for_visual_encoder = split_section_num_for_visual_encoder
 
         # ---- Decide devices/dtypes for subsystems ----
-        # Vision on CUDA if available; LLM on CPU by default to save VRAM.
+        # Vision on CUDA if available; LLM device will be inferred after load (see below).
         self.vision_device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+        # Default LLM device obeys env; will be overridden to CUDA if model is actually on CUDA.
         self.llm_device = torch.device(
             "cpu" if os.getenv("LMDRIVE_LLM_CPU", "1") == "1" or not torch.cuda.is_available()
             else "cuda"
         )
         vision_dtype = torch.float16 if self.vision_device.type == "cuda" else torch.float32
-        llm_dtype = torch.float32 if self.llm_device.type == "cpu" else torch.float16
 
         # visual encoder
         self.visual_encoder = create_model(preception_model)  # TODO with timm
@@ -146,30 +151,161 @@ class Blip2VicunaDrive(Blip2Base):
         self.visual_encoder.to(self.vision_device, dtype=vision_dtype)
         self.ln_vision.to(self.vision_device, dtype=vision_dtype)
 
-        # ---- Load LLM on chosen device/dtype ----
-        if "opt" in llm_model:
+        # ========================= LLM LOAD (INT8) =========================
+        # Two paths:
+        #  (A) LLaVA-v1.5 (best in paper) -> load with LlavaForConditionalGeneration in 8-bit with safe device_map
+        #  (B) Other CausalLM (Vicuna/LLaMA/OPT) -> load AutoModelForCausalLM in 8-bit
+        is_llava = "llava" in (llm_model or "").lower()
+
+        if is_llava:
+            # ---- LLaVA path (quantized) ----
+            print("[LMDrive] LLaVA loading (8-bit)...", flush=True)
+
+            from transformers import LlavaForConditionalGeneration, CLIPImageProcessor
+            from huggingface_hub import hf_hub_download
+            import json, tempfile
+
+            # Use slow tokenizer to avoid fast-tokenizer JSON issues
+            from transformers import AutoTokenizer
+            self.llm_tokenizer = AutoTokenizer.from_pretrained(
+                llm_model, use_fast=False, truncation_side="left", trust_remote_code=True
+            )
+
+            # Determine vision tower (fallback if missing in config)
+            vision_tower = "openai/clip-vit-large-patch14-336"
+            cfg = None
+            cfg_path_local = os.path.join(llm_model, "config.json")
+            if os.path.isfile(cfg_path_local):
+                try:
+                    cfg = json.load(open(cfg_path_local, "r"))
+                except Exception:
+                    cfg = None
+            else:
+                try:
+                    cfg_path_hf = hf_hub_download(repo_id=llm_model, filename="config.json")
+                    cfg = json.load(open(cfg_path_hf, "r"))
+                except Exception:
+                    cfg = None
+            if isinstance(cfg, dict):
+                vision_tower = cfg.get("mm_vision_tower", vision_tower)
+
+            # Build image processor explicitly
+            self.llava_image_processor = CLIPImageProcessor.from_pretrained(vision_tower)
+
+            # BitsAndBytes with FP32 CPU offload enabled (we'll park a tiny head on CPU)
+            bnb_config = BitsAndBytesConfig(
+                load_in_8bit=True,
+                llm_int8_enable_fp32_cpu_offload=True,
+            )
+
+            # Explicit multi-device map to force module-wise dispatch (no full-model .to(...))
+            _llava_device_map = {
+                "language_model": "cuda:0",
+                "language_model.lm_head": "cpu",   # tiny fp head on CPU to prevent collapse
+                "vision_tower": "cuda:0",
+                "multi_modal_projector": "cuda:0",
+            }
+            _offload = os.path.join(tempfile.gettempdir(), "llava_offload")
+            os.makedirs(_offload, exist_ok=True)
+
+            # ---- SAFE INIT PATCH (LLaVA) ----------------------------------------------
+            # Avoid initializing int8 (quantized) params with normal_ during HF load.
+            try:
+                from transformers.models.llava import modeling_llava as _llava_mod
+                import torch as _t  # alias avoids function-scope shadowing of top-level torch
+
+                _orig_llava_init = _llava_mod.LlavaPreTrainedModel._init_weights
+
+                def _safe_llava_init(self, module):
+                    # Only initialize floating-point parameters; skip int8/char etc.
+                    w = getattr(module, "weight", None)
+                    if w is not None and not _t.is_floating_point(w):
+                        return
+                    b = getattr(module, "bias", None)
+                    if b is not None and not _t.is_floating_point(b):
+                        return
+                    return _orig_llava_init(self, module)
+
+                _llava_mod.LlavaPreTrainedModel._init_weights = _safe_llava_init
+                print("[drive] Patched LLaVA _init_weights to skip non-float params.", flush=True)
+            except Exception as _e:
+                print("[drive] LLaVA init-weight patch skipped:", _e, flush=True)
+            # ---------------------------------------------------------------------------
+
+            self.llm_model = LlavaForConditionalGeneration.from_pretrained(
+                llm_model,
+                quantization_config=bnb_config,
+                device_map=_llava_device_map,
+                offload_folder=_offload,
+                trust_remote_code=True,
+            )
+
+            # If the model is on CUDA via device map, ensure self.llm_device reflects that
+            if hasattr(self.llm_model, "hf_device_map"):
+                if any("cuda" in str(d) for d in self.llm_model.hf_device_map.values()):
+                    self.llm_device = torch.device("cuda")
+
+            print("[LMDrive] LLaVA loaded. device_map:", getattr(self.llm_model, "hf_device_map", None), flush=True)
+
+            # (Optional) tiny speed tweak: move the small head back to CUDA
+            try:
+                self.llm_model.language_model.lm_head = self.llm_model.language_model.lm_head.to("cuda")
+            except Exception:
+                pass
+
+        else:
+            # ---- Generic CausalLM path (quantized) ----
+            bnb_config = BitsAndBytesConfig(
+                load_in_8bit=True,
+                llm_int8_enable_fp32_cpu_offload=False,
+            )
+
+            # Use slow tokenizer for robustness
+            from transformers import AutoTokenizer
             self.llm_tokenizer = AutoTokenizer.from_pretrained(
                 llm_model, use_fast=False, truncation_side="left"
             )
-            self.llm_model = OPTForCausalLM.from_pretrained(
-                llm_model, torch_dtype=llm_dtype, low_cpu_mem_usage=True
-            )
-        else:
-            self.llm_tokenizer = LlamaTokenizer.from_pretrained(
-                llm_model, use_fast=False, truncation_side="left"
-            )
-            self.llm_model = LlamaForCausalLM.from_pretrained(
-                llm_model, torch_dtype=llm_dtype, low_cpu_mem_usage=True
+
+            # IMPORTANT: don't pass torch_dtype/low_cpu_mem_usage; keep device_map="auto"
+            self.llm_model = AutoModelForCausalLM.from_pretrained(
+                llm_model,
+                quantization_config=bnb_config,
+                device_map="auto",
             )
 
-        # Put the LLM on its target device (CPU by default)
-        self.llm_model.to(self.llm_device)
+            # If the model is on CUDA via device map, ensure self.llm_device reflects that
+            if hasattr(self.llm_model, "hf_device_map"):
+                if any("cuda" in str(d) for d in self.llm_model.hf_device_map.values()):
+                    self.llm_device = torch.device("cuda")
 
-        self.llm_tokenizer.add_special_tokens({"pad_token": "[PAD]"})
-        self.llm_tokenizer.add_special_tokens({"bos_token": "</s>"})
-        self.llm_tokenizer.add_special_tokens({"eos_token": "</s>"})
-        self.llm_tokenizer.add_special_tokens({"unk_token": "</s>"})
-        self.llm_model.resize_token_embeddings(len(self.llm_tokenizer))
+        # NOTE: do *not* call self.llm_model.to(self.llm_device) — quantized models must not be .to(...)
+
+        # ---------- Special tokens (NO RESIZE in 8-bit path) ----------
+        tok = self.llm_tokenizer
+
+        # Do NOT change vocab when using accelerate hooks + int8. Just map pad to an existing token.
+        if tok.pad_token is None:
+            if tok.eos_token is not None:
+                tok.pad_token = tok.eos_token
+            elif tok.bos_token is not None:
+                tok.pad_token = tok.bos_token
+            elif tok.unk_token is not None:
+                tok.pad_token = tok.unk_token
+            else:
+                # Rare fallback: ensure unk exists, then reuse as pad. Still avoid resize().
+                tok.add_special_tokens({"unk_token": "<unk>"})
+                tok.pad_token = tok.unk_token
+
+        # Sync IDs to model config (no embedding resize!)
+        if tok.pad_token_id is not None:
+            self.llm_model.config.pad_token_id = tok.pad_token_id
+        if tok.eos_token_id is not None:
+            self.llm_model.config.eos_token_id = tok.eos_token_id
+        if tok.bos_token_id is not None:
+            self.llm_model.config.bos_token_id = tok.bos_token_id
+        if tok.unk_token_id is not None:
+            self.llm_model.config.unk_token_id = tok.unk_token_id
+        # ---------------------- END special-token block --------------------
 
         if self.has_gru_decoder:
             self.waypoints_fc = nn.Sequential(
@@ -196,13 +332,13 @@ class Blip2VicunaDrive(Blip2Base):
             self.Qformer, self.query_tokens = self.init_Qformer(
                 4, self.visual_encoder.num_features
             )
+            # Q-Former is NOT quantized; safe to resize using tokenizer length.
             self.Qformer.resize_token_embeddings(len(self.llm_tokenizer))
             self.Qformer.cls = None
             # Move Q-former & query tokens to vision_device
             self.Qformer.to(self.vision_device, dtype=vision_dtype)
             with torch.no_grad():
                 self.query_tokens.data = self.query_tokens.data.to(self.vision_device, dtype=vision_dtype)
-
 
         if self.has_lora:
             loraconfig = LoraConfig(
@@ -598,7 +734,12 @@ class Blip2VicunaDrive(Blip2Base):
 
         image_embeds = image_embeds.view(bs, t, *image_embeds.size()[1:])
 
-        # ----- Hand-off to LLM device (CPU by default) -----
+        # ----- Hand-off to LLM device (ensure it matches where the model lives) -----
+        # If the quantized model is on CUDA per device_map, ensure tensors go to CUDA.
+        if hasattr(self, "llm_model") and hasattr(self.llm_model, "hf_device_map"):
+            if any("cuda" in str(d) for d in self.llm_model.hf_device_map.values()):
+                self.llm_device = torch.device("cuda")
+
         # Move image tokens to the LLM device before concatenation with text embeddings.
         image_embeds = image_embeds.to(self.llm_device)
 
@@ -662,11 +803,21 @@ class Blip2VicunaDrive(Blip2Base):
         wp_target_index = torch.tensor(wp_target_index, device=self.llm_device).long()
 
         with self.maybe_autocast():
-            hidden_states = self.llm_model(
+            outputs = self.llm_model(
                 inputs_embeds=llm_inputs,
                 attention_mask=llm_attention_mask,
-                return_dict=False,
+                output_hidden_states=True,   # <-- request them
+                return_dict=True, 
             )
+            if hasattr(outputs, "hidden_states") and outputs.hidden_states is not None:
+                hidden_states = outputs.hidden_states[-1]   # [B, T, hidden_size]
+            elif hasattr(outputs, "last_hidden_state"):     # (some base models)
+                hidden_states = outputs.last_hidden_state
+            else:
+                raise RuntimeError(
+                    "LLM did not return hidden states. Ensure `output_hidden_states=True`."
+            )
+
 
         # predicted_waypoints: bs, seq_len, 10
         if self.has_gru_decoder:
